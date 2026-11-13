@@ -26,6 +26,17 @@ Produce `bin\Keyhop.exe`. Al primo avvio crea `bin\keyhop.ini` con la configuraz
 | `Backspace` | Torna indietro di un passo |
 | `Esc` | Chiude senza cliccare |
 
+### Segnaposti
+
+A griglia aperta:
+
+| Tasto | Azione |
+|---|---|
+| `Ctrl` + `0`-`9` | Salva la posizione attuale del cursore nel segnaposto |
+| `0`-`9` | Salta al segnaposto (poi `Spazio` per cliccare, o una lettera della sotto-griglia per affinare) |
+
+I segnaposti compaiono sulla griglia come pallini numerati e sono salvati in `bin\keyhop.marks`, quindi restano anche dopo il riavvio. Funzionano anche i tasti del tastierino numerico.
+
 ### Modalità scroll
 
 Si attiva con `ò` (il tasto a destra della `L`) a griglia aperta, anche dopo aver scelto una cella.

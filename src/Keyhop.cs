@@ -226,6 +226,52 @@ highlight = #FF8C00
         public int SelCol, SelRow;        // chosen cell once Mode == Sub
         public int SelSub = -1;           // chosen sub cell, -1 = none
         public Mode ScrollFrom;           // mode to return to when leaving scroll mode with Backspace
+        public readonly Dictionary<int, Point> Marks = new Dictionary<int, Point>();  // digit -> screen point
+
+        public static string MarksPath { get { return Path.Combine(Program.BaseDir, "keyhop.marks"); } }
+
+        public void LoadMarks()
+        {
+            Marks.Clear();
+            try
+            {
+                if (!File.Exists(MarksPath)) return;
+                foreach (string line in File.ReadAllLines(MarksPath))
+                {
+                    // Format: digit=x,y
+                    string[] kv = line.Split('=');
+                    if (kv.Length != 2) continue;
+                    string[] xy = kv[1].Split(',');
+                    int d, x, y;
+                    if (xy.Length == 2 && int.TryParse(kv[0].Trim(), out d) && d >= 0 && d <= 9
+                        && int.TryParse(xy[0].Trim(), out x) && int.TryParse(xy[1].Trim(), out y))
+                        Marks[d] = new Point(x, y);
+                }
+            }
+            catch (Exception ex) { Program.Log("marks load: " + ex.Message); }
+        }
+
+        public void SaveMarks()
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                for (int d = 0; d <= 9; d++)
+                {
+                    Point p;
+                    if (Marks.TryGetValue(d, out p)) sb.AppendLine(d + "=" + p.X + "," + p.Y);
+                }
+                File.WriteAllText(MarksPath, sb.ToString());
+            }
+            catch (Exception ex) { Program.Log("marks save: " + ex.Message); }
+        }
+
+        // Cell containing a screen point, clamped to the grid.
+        public void CellAt(Point p, out int col, out int row)
+        {
+            col = Math.Max(0, Math.Min(Cols - 1, (p.X - Bounds.X) * Cols / Math.Max(1, Bounds.Width)));
+            row = Math.Max(0, Math.Min(Rows - 1, (p.Y - Bounds.Y) * Rows / Math.Max(1, Bounds.Height)));
+        }
 
         public void Reset(Config cfg, Rectangle bounds)
         {
@@ -269,7 +315,7 @@ highlight = #FF8C00
         const int VK_BACK = 0x08, VK_TAB = 0x09, VK_RETURN = 0x0D, VK_SHIFT = 0x10, VK_CONTROL = 0x11,
                   VK_MENU = 0x12, VK_CAPITAL = 0x14, VK_ESCAPE = 0x1B, VK_SPACE = 0x20,
                   VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28,
-                  VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_OEM_PERIOD = 0xBE;
+                  VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_NUMPAD0 = 0x60, VK_OEM_PERIOD = 0xBE;
         // Scroll mode key, by scan code so it does not depend on the layout: the key right of L ('ò' on Italian).
         const int SCAN_SCROLL = 0x27;
         const int MIN_WHEEL_CHUNK = 10;   // wheel units per event; legacy apps add them up to 120
@@ -291,6 +337,7 @@ highlight = #FF8C00
         {
             LoadConfig(true);
             st.Reset(cfg, Screen.PrimaryScreen.Bounds);
+            st.LoadMarks();
             scrollTimer.Interval = 15;
             scrollTimer.Tick += ScrollTick;
 
@@ -430,6 +477,13 @@ highlight = #FF8C00
             return '\0';
         }
 
+        static int VkToDigit(int vk)
+        {
+            if (vk >= 0x30 && vk <= 0x39) return vk - 0x30;
+            if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD0 + 9) return vk - VK_NUMPAD0;
+            return -1;
+        }
+
         static Point NudgeDir(char ch)
         {
             switch (ch)
@@ -492,6 +546,19 @@ highlight = #FF8C00
                 case VK_DOWN: Nudge(0, 1); return;
             }
 
+            // Digits: Ctrl+N saves the cursor position as mark N, N jumps back to it.
+            // A digit used in grid_keys/sub_keys keeps its grid meaning.
+            int digit = VkToDigit(vk);
+            if (digit >= 0)
+            {
+                string layoutKeys = st.Mode == Mode.Sub ? cfg.SubKeys : cfg.GridKeys;
+                if (layoutKeys.IndexOf((char)('0' + digit)) < 0 || vk >= VK_NUMPAD0)
+                {
+                    if (IsDown(VK_CONTROL)) SaveMark(digit); else JumpToMark(digit);
+                    return;
+                }
+            }
+
             char ch = VkToChar(vk);
             if (ch == '\0') return;
 
@@ -546,6 +613,31 @@ highlight = #FF8C00
         }
 
         static void MoveTo(Point p) { Native.SetCursorPos(p.X, p.Y); }
+
+        // -------------------------------------------------------- marks
+
+        void SaveMark(int digit)
+        {
+            Native.POINT p;
+            Native.GetCursorPos(out p);
+            st.Marks[digit] = new Point(p.X, p.Y);
+            overlay.RequestRender();
+            // File write happens after the hook has returned.
+            overlay.BeginInvoke(new Action(st.SaveMarks));
+        }
+
+        void JumpToMark(int digit)
+        {
+            Point p;
+            if (!st.Marks.TryGetValue(digit, out p)) return;
+            MoveTo(p);
+            // Land in the sub-grid of that cell: Space clicks right away, or refine first.
+            st.CellAt(p, out st.SelCol, out st.SelRow);
+            st.TypedCol = -1;
+            st.SelSub = -1;
+            st.Mode = Mode.Sub;
+            overlay.RequestRender();
+        }
 
         // -------------------------------------------------------- scroll mode
 
@@ -706,6 +798,7 @@ highlight = #FF8C00
                         if (st.Mode == Mode.Grid) PaintGrid(g, b.Width, b.Height);
                         else if (st.Mode == Mode.Sub) PaintSub(g);
                         else PaintScroll(g);
+                        if (st.Mode != Mode.Scroll) PaintMarks(g);
                     }
                     catch (Exception ex) { Program.Log("paint: " + ex); }
                 }
@@ -778,6 +871,30 @@ highlight = #FF8C00
                         i == st.SelSub ? hlBack : back, fore, scale * 0.5f);
                 g.DrawRectangle(hl, cell.X, cell.Y, cell.Width, cell.Height);
             }
+        }
+
+        // Saved marks as small numbered dots, so you can see what each digit jumps to.
+        void PaintMarks(Graphics g)
+        {
+            if (st.Marks.Count == 0) return;
+            Config c = st.Cfg;
+            float scale = DpiScale;
+            float r = 8f * scale;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var dot = new SolidBrush(c.Highlight))
+            using (var text = new SolidBrush(Color.FromArgb(255, 20, 20, 20)))
+            using (var font = new Font("Segoe UI", 11f * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                foreach (KeyValuePair<int, Point> m in st.Marks)
+                {
+                    if (!st.Bounds.Contains(m.Value)) continue;
+                    float x = m.Value.X - st.Bounds.X, y = m.Value.Y - st.Bounds.Y;
+                    var box = new RectangleF(x - r, y - r, 2 * r, 2 * r);
+                    g.FillEllipse(dot, box);
+                    g.DrawString(m.Key.ToString(), font, text, box, centered);
+                }
+            }
+            g.SmoothingMode = SmoothingMode.None;
         }
 
         // Small marker around the cursor: the wheel goes to whatever is under it.
