@@ -22,8 +22,22 @@ Produce `bin\Keyhop.exe`. Al primo avvio crea `bin\keyhop.ini` con la configuraz
 | `Tab` | Doppio click |
 | `Invio` | Click destro |
 | `.` | Click centrale |
+| `ò` | Modalità scroll nel punto del cursore (di nuovo `ò` per chiudere) |
 | `Backspace` | Torna indietro di un passo |
 | `Esc` | Chiude senza cliccare |
+
+### Modalità scroll
+
+Si attiva con `ò` (il tasto a destra della `L`) a griglia aperta, anche dopo aver scelto una cella.
+Lo scroll è continuo finché tieni premuto il tasto e accelera dopo un attimo.
+
+| Tasto | Azione |
+|---|---|
+| `j` / `k` o `↓` / `↑` | Giù / su |
+| `d` / `u` | Giù / su veloce |
+| `h` / `l` o `←` / `→` | Sinistra / destra |
+| `Backspace` | Torna alla griglia |
+| `Esc`, `CapsLock`, `ò` | Chiude |
 
 Tenendo premuto `Ctrl`/`Shift`/`Alt` mentre si clicca si ottiene il click modificato (es. `Ctrl+Spazio` = Ctrl+click).
 

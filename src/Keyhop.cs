@@ -63,7 +63,9 @@ namespace Keyhop
         public int SubColumns = 5;
         public int Nudge = 4;
         public int NudgeBig = 40;
-        public float FontSize = 12f;       // pixels at 100% scaling
+        public int ScrollSpeed = 1500;     // wheel units per second (120 = one notch)
+        public int ScrollFast = 4;         // multiplier for d/u
+        public float FontSize = 12f;      // pixels at 100% scaling
         public double Opacity = 1.0;
         public Color LineColor = ParseColor("#CCA0A0A0");
         public Color LabelBack = ParseColor("#8C141414");
@@ -90,6 +92,11 @@ sub_columns = 5
 # Tenendo premuto Shift si usa il passo grande.
 nudge = 4
 nudge_big = 40
+
+# Scroll (tasto ò con la griglia aperta). Velocita' in unita' rotella al secondo (120 = 1 scatto);
+# scroll_fast moltiplica la velocita' dei tasti d/u.
+scroll_speed = 1500
+scroll_fast = 4
 
 # Aspetto. font_size in pixel al 100% di scala; opacity (0.2-1) vale per tutta la griglia.
 # Colori nel formato #RRGGBB oppure #AARRGGBB, dove AA e' l'opacita' (FF = pieno, 00 = invisibile).
@@ -148,6 +155,8 @@ highlight = #FF8C00
                 case "sub_columns": SubColumns = ParseInt(val, 1, 36); break;
                 case "nudge": Nudge = ParseInt(val, 1, 500); break;
                 case "nudge_big": NudgeBig = ParseInt(val, 1, 2000); break;
+                case "scroll_speed": ScrollSpeed = ParseInt(val, 50, 20000); break;
+                case "scroll_fast": ScrollFast = ParseInt(val, 1, 20); break;
                 case "font_size": FontSize = (float)ParseDouble(val, 6, 48); break;
                 case "opacity": Opacity = ParseDouble(val, 0.2, 1.0); break;
                 case "line_color": LineColor = ParseColor(val); break;
@@ -205,7 +214,7 @@ highlight = #FF8C00
 
     // ------------------------------------------------------------------ state
 
-    enum Mode { Grid, Sub }
+    enum Mode { Grid, Sub, Scroll }
 
     class GridState
     {
@@ -216,6 +225,7 @@ highlight = #FF8C00
         public int TypedCol = -1;         // first letter typed (column), -1 = none
         public int SelCol, SelRow;        // chosen cell once Mode == Sub
         public int SelSub = -1;           // chosen sub cell, -1 = none
+        public Mode ScrollFrom;           // mode to return to when leaving scroll mode with Backspace
 
         public void Reset(Config cfg, Rectangle bounds)
         {
@@ -260,6 +270,9 @@ highlight = #FF8C00
                   VK_MENU = 0x12, VK_CAPITAL = 0x14, VK_ESCAPE = 0x1B, VK_SPACE = 0x20,
                   VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28,
                   VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_OEM_PERIOD = 0xBE;
+        // Scroll mode key, by scan code so it does not depend on the layout: the key right of L ('ò' on Italian).
+        const int SCAN_SCROLL = 0x27;
+        const int MIN_WHEEL_CHUNK = 10;   // wheel units per event; legacy apps add them up to 120
 
         readonly Native.LowLevelKeyboardProc hookProc;   // kept alive for the hook's lifetime
         readonly IntPtr hook;
@@ -267,6 +280,9 @@ highlight = #FF8C00
         readonly Overlay overlay;
         readonly GridState st = new GridState();
         readonly HashSet<int> swallowed = new HashSet<int>();  // keys whose key-down we ate (also = held keys)
+        readonly System.Windows.Forms.Timer scrollTimer = new System.Windows.Forms.Timer();
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        double scrollStart, scrollLast, accV, accH;
         Config cfg;
         DateTime cfgTime;
         bool active;
@@ -275,6 +291,8 @@ highlight = #FF8C00
         {
             LoadConfig(true);
             st.Reset(cfg, Screen.PrimaryScreen.Bounds);
+            scrollTimer.Interval = 15;
+            scrollTimer.Tick += ScrollTick;
 
             overlay = new Overlay(st);
             IntPtr forceHandle = overlay.Handle;   // create the window now so the first show is instant
@@ -353,7 +371,7 @@ highlight = #FF8C00
                     bool up = msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP;
                     try
                     {
-                        if (HandleKey((int)k.vkCode, down, up)) return (IntPtr)1;
+                        if (HandleKey((int)k.vkCode, (int)k.scanCode, down, up)) return (IntPtr)1;
                     }
                     catch (Exception ex) { Program.Log("hook: " + ex); }
                 }
@@ -362,7 +380,7 @@ highlight = #FF8C00
         }
 
         // Returns true when the key must be hidden from the rest of the system.
-        bool HandleKey(int vk, bool down, bool up)
+        bool HandleKey(int vk, int scan, bool down, bool up)
         {
             if (up) return swallowed.Remove(vk);
             if (!down) return false;
@@ -386,7 +404,7 @@ highlight = #FF8C00
 
             swallowed.Add(vk);
             if (repeat && !IsRepeatable(vk)) return true;
-            OnKey(vk);
+            OnKey(vk, scan);
             return true;
         }
 
@@ -439,11 +457,26 @@ highlight = #FF8C00
         void Deactivate()
         {
             active = false;
+            scrollTimer.Stop();
             overlay.BeginInvoke(new Action(overlay.Hide));
         }
 
-        void OnKey(int vk)
+        void OnKey(int vk, int scan)
         {
+            if (scan == SCAN_SCROLL)
+            {
+                if (st.Mode == Mode.Scroll) Deactivate(); else EnterScroll();
+                return;
+            }
+            if (st.Mode == Mode.Scroll)
+            {
+                if (IsScrollKey(vk)) { StartScroll(); return; }
+                if (vk == VK_BACK) { scrollTimer.Stop(); st.Mode = st.ScrollFrom; overlay.RequestRender(); return; }
+                // Only Esc/CapsLock and the click keys (handled below) do something here.
+                if (vk != VK_ESCAPE && vk != VK_CAPITAL && vk != VK_SPACE && vk != VK_TAB
+                    && vk != VK_RETURN && vk != VK_OEM_PERIOD) return;
+            }
+
             switch (vk)
             {
                 case VK_ESCAPE:
@@ -513,6 +546,59 @@ highlight = #FF8C00
         }
 
         static void MoveTo(Point p) { Native.SetCursorPos(p.X, p.Y); }
+
+        // -------------------------------------------------------- scroll mode
+
+        void EnterScroll()
+        {
+            st.ScrollFrom = st.Mode;
+            st.Mode = Mode.Scroll;
+            overlay.RequestRender();
+        }
+
+        static bool IsScrollKey(int vk)
+        {
+            return (vk >= VK_LEFT && vk <= VK_DOWN)
+                || vk == 'H' || vk == 'J' || vk == 'K' || vk == 'L' || vk == 'D' || vk == 'U';
+        }
+
+        bool Held(int vk) { return swallowed.Contains(vk); }
+
+        void StartScroll()
+        {
+            if (scrollTimer.Enabled) return;
+            scrollStart = scrollLast = clock.Elapsed.TotalSeconds;
+            accV = accH = 0;
+            scrollTimer.Start();
+        }
+
+        // Runs while a scroll key is held: sends small wheel steps for smooth, continuous scrolling.
+        void ScrollTick(object sender, EventArgs e)
+        {
+            if (!active || st.Mode != Mode.Scroll) { scrollTimer.Stop(); return; }
+
+            int v = 0, h = 0;
+            bool fast = false;
+            if (Held(VK_UP) || Held('K')) v += 1;
+            if (Held(VK_DOWN) || Held('J')) v -= 1;
+            if (Held('U')) { v += 1; fast = true; }
+            if (Held('D')) { v -= 1; fast = true; }
+            if (Held(VK_RIGHT) || Held('L')) h += 1;
+            if (Held(VK_LEFT) || Held('H')) h -= 1;
+            if (v == 0 && h == 0) { scrollTimer.Stop(); return; }
+
+            double now = clock.Elapsed.TotalSeconds;
+            double dt = Math.Min(0.05, now - scrollLast);
+            scrollLast = now;
+            // Start gently and reach full speed after ~0.35 s, so a short tap moves just a little.
+            double ramp = 0.35 + 0.65 * Math.Min(1.0, (now - scrollStart) / 0.35);
+            double step = cfg.ScrollSpeed * (fast ? cfg.ScrollFast : 1) * ramp * dt;
+
+            accV += v * step;
+            accH += h * step;
+            if (Math.Abs(accV) >= MIN_WHEEL_CHUNK) { int d = (int)accV; accV -= d; Native.Wheel(d, false); }
+            if (Math.Abs(accH) >= MIN_WHEEL_CHUNK) { int d = (int)accH; accH -= d; Native.Wheel(d, true); }
+        }
 
         void ClickAndClose(uint downFlag, uint upFlag, int count)
         {
@@ -617,7 +703,9 @@ highlight = #FF8C00
                     g.SmoothingMode = SmoothingMode.None;
                     try
                     {
-                        if (st.Mode == Mode.Grid) PaintGrid(g, b.Width, b.Height); else PaintSub(g);
+                        if (st.Mode == Mode.Grid) PaintGrid(g, b.Width, b.Height);
+                        else if (st.Mode == Mode.Sub) PaintSub(g);
+                        else PaintScroll(g);
                     }
                     catch (Exception ex) { Program.Log("paint: " + ex); }
                 }
@@ -689,6 +777,27 @@ highlight = #FF8C00
                     DrawLabel(g, c.SubKeys[i].ToString().ToUpperInvariant(), st.SubCell(i), font,
                         i == st.SelSub ? hlBack : back, fore, scale * 0.5f);
                 g.DrawRectangle(hl, cell.X, cell.Y, cell.Width, cell.Height);
+            }
+        }
+
+        // Small marker around the cursor: the wheel goes to whatever is under it.
+        void PaintScroll(Graphics g)
+        {
+            Config c = st.Cfg;
+            float scale = DpiScale;
+            Native.POINT p;
+            Native.GetCursorPos(out p);
+            float x = p.X - st.Bounds.X, y = p.Y - st.Bounds.Y;
+            float r = 18f * scale;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var ring = new Pen(c.Highlight, Math.Max(2f, 2.5f * scale)))
+            using (var back = new SolidBrush(c.LabelBack))
+            using (var fore = new SolidBrush(c.LabelText))
+            using (var font = new Font("Segoe UI", c.FontSize * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                g.DrawEllipse(ring, x - r, y - r, 2 * r, 2 * r);
+                var below = new RectangleF(x - 60 * scale, y + r + 4 * scale, 120 * scale, c.FontSize * scale * 1.6f);
+                DrawLabel(g, "SCROLL", below, font, back, fore, scale);
             }
         }
 
@@ -811,6 +920,19 @@ highlight = #FF8C00
         {
             try { uint d = GetDpiForWindow(hwnd); return d == 0 ? 96u : d; }
             catch (EntryPointNotFoundException) { return 96; }
+        }
+
+        const uint MOUSEEVENTF_WHEEL = 0x0800, MOUSEEVENTF_HWHEEL = 0x1000;
+
+        // delta > 0 scrolls up (vertical) or right (horizontal); 120 = one wheel notch.
+        public static void Wheel(int delta, bool horizontal)
+        {
+            var inputs = new INPUT[1];
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].mi.dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
+            inputs[0].mi.mouseData = unchecked((uint)delta);
+            if (SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT))) == 0)
+                Program.Log("SendInput wheel failed: " + Marshal.GetLastWin32Error());
         }
 
         public static void Click(uint downFlag, uint upFlag, int count)
