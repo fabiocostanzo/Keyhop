@@ -1,0 +1,34 @@
+# Keyhop
+
+Puntatore guidato da tastiera per Windows. Nessuna dipendenza: si compila con il `csc.exe` incluso in Windows.
+
+## Build
+
+```
+build.bat
+```
+
+Produce `bin\Keyhop.exe`. Al primo avvio crea `bin\keyhop.ini` con la configurazione di default.
+
+## Uso
+
+| Tasto | Azione |
+|---|---|
+| `CapsLock` | Apre / chiude la griglia (`Shift+CapsLock` = blocco maiuscole normale) |
+| 2 lettere | Colonna + riga: il cursore salta al centro della cella |
+| 1 lettera (`qwert asdfg zxcvb`) | Sotto-griglia di precisione dentro la cella |
+| Frecce, `h j k l` | Spostamento fine (con `Shift` passo grande) |
+| `Spazio` | Click sinistro |
+| `Tab` | Doppio click |
+| `Invio` | Click destro |
+| `.` | Click centrale |
+| `Backspace` | Torna indietro di un passo |
+| `Esc` | Chiude senza cliccare |
+
+Tenendo premuto `Ctrl`/`Shift`/`Alt` mentre si clicca si ottiene il click modificato (es. `Ctrl+Spazio` = Ctrl+click).
+
+La configurazione viene riletta automaticamente alla successiva apertura della griglia se il file è cambiato. Gli errori finiscono in `bin\keyhop.log`.
+
+## Limiti noti
+
+- Non funziona sopra finestre avviate come amministratore (limitazione UIPI di Windows) né su schermata UAC/blocco.

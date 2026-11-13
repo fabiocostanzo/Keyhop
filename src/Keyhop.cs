@@ -1,0 +1,830 @@
+// Keyhop - keyboard-driven pointer for Windows.
+// Press CapsLock, type two letters to jump to a grid cell, optionally one more
+// letter to refine inside the cell, then Space/Enter/Tab/. to click.
+// Written in C# 5 so it compiles with the csc.exe bundled in Windows.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyTitle("Keyhop")]
+[assembly: System.Reflection.AssemblyProduct("Keyhop")]
+[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+
+namespace Keyhop
+{
+    static class Program
+    {
+        [STAThread]
+        static void Main()
+        {
+            bool created;
+            using (var mutex = new Mutex(true, "Keyhop.SingleInstance", out created))
+            {
+                if (!created) return;
+                Native.EnableDpiAwareness();
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new KeyhopApp());
+                GC.KeepAlive(mutex);
+            }
+        }
+
+        public static string BaseDir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
+
+        public static void Log(string msg)
+        {
+            try
+            {
+                File.AppendAllText(Path.Combine(BaseDir, "keyhop.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
+            }
+            catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ config
+
+    class Config
+    {
+        public string GridKeys = "abcdefghijklmnopqrstuvwxyz";
+        public int Columns = 0;            // 0 = one column per grid key
+        public int Rows = 0;               // 0 = one row per grid key
+        public string SubKeys = "qwertasdfgzxcvb";
+        public int SubColumns = 5;
+        public int Nudge = 4;
+        public int NudgeBig = 40;
+        public float FontSize = 12f;       // pixels at 100% scaling
+        public double Opacity = 1.0;
+        public Color LineColor = ParseColor("#CCA0A0A0");
+        public Color LabelBack = ParseColor("#8C141414");
+        public Color LabelText = ParseColor("#CCA0A0A0");
+        public Color Highlight = ParseColor("#FF8C00");
+
+        public const string DefaultText =
+@"# Keyhop - configurazione
+# Modifica e salva: viene riletta automaticamente alla prossima apertura della griglia.
+
+# Tasti delle etichette della griglia (prima lettera = colonna, seconda = riga).
+# Solo lettere a-z e cifre 0-9, senza ripetizioni.
+grid_keys = abcdefghijklmnopqrstuvwxyz
+# Numero di colonne (0 = una per ogni tasto di grid_keys)
+columns = 0
+# Numero di righe (0 = una per ogni tasto di grid_keys, quindi da AA a ZZ)
+rows = 0
+
+# Sotto-griglia di precisione dentro la cella scelta
+sub_keys = qwertasdfgzxcvb
+sub_columns = 5
+
+# Spostamento fine del cursore in pixel (frecce, oppure h/j/k/l nella sotto-griglia).
+# Tenendo premuto Shift si usa il passo grande.
+nudge = 4
+nudge_big = 40
+
+# Aspetto. font_size in pixel al 100% di scala; opacity (0.2-1) vale per tutta la griglia.
+# Colori nel formato #RRGGBB oppure #AARRGGBB, dove AA e' l'opacita' (FF = pieno, 00 = invisibile).
+font_size = 12
+opacity = 1
+line_color = #CCA0A0A0
+label_text = #CCA0A0A0
+# Sfondo dietro le lettere (00 davanti per toglierlo)
+label_back = #8C141414
+highlight = #FF8C00
+";
+
+        public static string FilePath { get { return Path.Combine(Program.BaseDir, "keyhop.ini"); } }
+
+        public static Config Load(out string error)
+        {
+            var c = new Config();
+            error = null;
+            string path = FilePath;
+            if (!File.Exists(path))
+            {
+                try { File.WriteAllText(path, DefaultText, new UTF8Encoding(false)); }
+                catch (Exception ex) { error = "impossibile creare keyhop.ini: " + ex.Message; }
+                return c;
+            }
+
+            var errors = new List<string>();
+            int ln = 0;
+            foreach (string raw in File.ReadAllLines(path))
+            {
+                ln++;
+                string line = raw.Trim();
+                if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                int eq = line.IndexOf('=');
+                if (eq < 0) { errors.Add("riga " + ln + ": manca '='"); continue; }
+                string key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                string val = line.Substring(eq + 1).Trim();
+                int hash = val.IndexOf(" #");
+                if (hash >= 0) val = val.Substring(0, hash).Trim();
+                try { c.Set(key, val); }
+                catch (Exception ex) { errors.Add("riga " + ln + " (" + key + "): " + ex.Message); }
+            }
+            c.Validate(errors);
+            if (errors.Count > 0) error = string.Join("\n", errors.ToArray());
+            return c;
+        }
+
+        void Set(string key, string val)
+        {
+            switch (key)
+            {
+                case "grid_keys": GridKeys = val.ToLowerInvariant(); break;
+                case "columns": Columns = ParseInt(val, 0, 100); break;
+                case "rows": Rows = ParseInt(val, 0, 100); break;
+                case "sub_keys": SubKeys = val.ToLowerInvariant(); break;
+                case "sub_columns": SubColumns = ParseInt(val, 1, 36); break;
+                case "nudge": Nudge = ParseInt(val, 1, 500); break;
+                case "nudge_big": NudgeBig = ParseInt(val, 1, 2000); break;
+                case "font_size": FontSize = (float)ParseDouble(val, 6, 48); break;
+                case "opacity": Opacity = ParseDouble(val, 0.2, 1.0); break;
+                case "line_color": LineColor = ParseColor(val); break;
+                case "label_back": LabelBack = ParseColor(val); break;
+                case "label_text": LabelText = ParseColor(val); break;
+                case "highlight": Highlight = ParseColor(val); break;
+                default: throw new Exception("chiave sconosciuta");
+            }
+        }
+
+        void Validate(List<string> errors)
+        {
+            var def = new Config();
+            string why = CheckKeys(GridKeys, 2);
+            if (why != null) { errors.Add("grid_keys: " + why); GridKeys = def.GridKeys; }
+            why = CheckKeys(SubKeys, 1);
+            if (why != null) { errors.Add("sub_keys: " + why); SubKeys = def.SubKeys; }
+        }
+
+        static string CheckKeys(string keys, int min)
+        {
+            if (keys.Length < min) return "troppo pochi tasti";
+            var seen = new HashSet<char>();
+            foreach (char ch in keys)
+            {
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))) return "carattere non ammesso '" + ch + "'";
+                if (!seen.Add(ch)) return "tasto ripetuto '" + ch + "'";
+            }
+            return null;
+        }
+
+        static int ParseInt(string s, int min, int max)
+        {
+            int v = int.Parse(s, CultureInfo.InvariantCulture);
+            if (v < min || v > max) throw new Exception("valore fuori intervallo " + min + "-" + max);
+            return v;
+        }
+
+        static double ParseDouble(string s, double min, double max)
+        {
+            double v = double.Parse(s.Replace(',', '.'), CultureInfo.InvariantCulture);
+            if (v < min || v > max) throw new Exception("valore fuori intervallo " + min + "-" + max);
+            return v;
+        }
+
+        static Color ParseColor(string s)
+        {
+            if (!s.StartsWith("#") || (s.Length != 7 && s.Length != 9))
+                throw new Exception("colore atteso nel formato #RRGGBB o #AARRGGBB");
+            uint v = uint.Parse(s.Substring(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            if (s.Length == 7) v |= 0xFF000000;
+            return Color.FromArgb(unchecked((int)v));
+        }
+    }
+
+    // ------------------------------------------------------------------ state
+
+    enum Mode { Grid, Sub }
+
+    class GridState
+    {
+        public Config Cfg;
+        public Rectangle Bounds;          // screen being covered, physical pixels
+        public int Cols, Rows, SubCols, SubRows;
+        public Mode Mode;
+        public int TypedCol = -1;         // first letter typed (column), -1 = none
+        public int SelCol, SelRow;        // chosen cell once Mode == Sub
+        public int SelSub = -1;           // chosen sub cell, -1 = none
+
+        public void Reset(Config cfg, Rectangle bounds)
+        {
+            Cfg = cfg;
+            Bounds = bounds;
+            int n = cfg.GridKeys.Length;
+            Cols = cfg.Columns > 0 ? Math.Min(cfg.Columns, n) : n;
+            if (cfg.Rows > 0) Rows = Math.Min(cfg.Rows, n);
+            else Rows = n;
+            SubCols = Math.Min(cfg.SubColumns, cfg.SubKeys.Length);
+            SubRows = (cfg.SubKeys.Length + SubCols - 1) / SubCols;
+            Mode = Mode.Grid;
+            TypedCol = -1;
+            SelSub = -1;
+        }
+
+        // Rectangles are relative to Bounds (i.e. overlay client coordinates).
+        public RectangleF Cell(int col, int row)
+        {
+            float w = Bounds.Width / (float)Cols, h = Bounds.Height / (float)Rows;
+            return new RectangleF(col * w, row * h, w, h);
+        }
+
+        public RectangleF SubCell(int index)
+        {
+            RectangleF c = Cell(SelCol, SelRow);
+            float w = c.Width / SubCols, h = c.Height / SubRows;
+            return new RectangleF(c.X + (index % SubCols) * w, c.Y + (index / SubCols) * h, w, h);
+        }
+
+        public Point ToScreen(RectangleF r)
+        {
+            return new Point(Bounds.X + (int)(r.X + r.Width / 2), Bounds.Y + (int)(r.Y + r.Height / 2));
+        }
+    }
+
+    // ------------------------------------------------------------------ app
+
+    class KeyhopApp : ApplicationContext
+    {
+        const int VK_BACK = 0x08, VK_TAB = 0x09, VK_RETURN = 0x0D, VK_SHIFT = 0x10, VK_CONTROL = 0x11,
+                  VK_MENU = 0x12, VK_CAPITAL = 0x14, VK_ESCAPE = 0x1B, VK_SPACE = 0x20,
+                  VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28,
+                  VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_OEM_PERIOD = 0xBE;
+
+        readonly Native.LowLevelKeyboardProc hookProc;   // kept alive for the hook's lifetime
+        readonly IntPtr hook;
+        readonly NotifyIcon tray;
+        readonly Overlay overlay;
+        readonly GridState st = new GridState();
+        readonly HashSet<int> swallowed = new HashSet<int>();  // keys whose key-down we ate (also = held keys)
+        Config cfg;
+        DateTime cfgTime;
+        bool active;
+
+        public KeyhopApp()
+        {
+            LoadConfig(true);
+            st.Reset(cfg, Screen.PrimaryScreen.Bounds);
+
+            overlay = new Overlay(st);
+            IntPtr forceHandle = overlay.Handle;   // create the window now so the first show is instant
+
+            tray = new NotifyIcon();
+            tray.Icon = MakeIcon();
+            tray.Text = "Keyhop - CapsLock per la griglia";
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Apri configurazione", null, delegate { OpenConfig(); });
+            menu.Items.Add("Ricarica configurazione", null, delegate { LoadConfig(true); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Esci", null, delegate { ExitThread(); });
+            tray.ContextMenuStrip = menu;
+            tray.Visible = true;
+
+            hookProc = HookCallback;
+            hook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, hookProc, Native.GetModuleHandle(null), 0);
+            if (hook == IntPtr.Zero)
+            {
+                Program.Log("SetWindowsHookEx failed: " + Marshal.GetLastWin32Error());
+                MessageBox.Show("Impossibile installare l'hook della tastiera.", "Keyhop");
+                ExitThread();
+            }
+        }
+
+        protected override void ExitThreadCore()
+        {
+            if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+            tray.Visible = false;
+            tray.Dispose();
+            overlay.Dispose();
+            base.ExitThreadCore();
+        }
+
+        // -------------------------------------------------------- config
+
+        void LoadConfig(bool notifyErrors)
+        {
+            string error;
+            cfg = Config.Load(out error);
+            try { cfgTime = File.GetLastWriteTimeUtc(Config.FilePath); } catch { }
+            if (error != null)
+            {
+                Program.Log("config: " + error.Replace("\n", " | "));
+                if (notifyErrors && tray != null)
+                    tray.ShowBalloonTip(5000, "Keyhop - errore in keyhop.ini", error, ToolTipIcon.Warning);
+            }
+        }
+
+        void ReloadConfigIfChanged()
+        {
+            try
+            {
+                if (File.GetLastWriteTimeUtc(Config.FilePath) != cfgTime) LoadConfig(true);
+            }
+            catch { }
+        }
+
+        void OpenConfig()
+        {
+            try { Process.Start("notepad.exe", "\"" + Config.FilePath + "\""); }
+            catch (Exception ex) { Program.Log("open config: " + ex.Message); }
+        }
+
+        // -------------------------------------------------------- keyboard hook
+
+        IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                var k = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
+                if ((k.flags & Native.LLKHF_INJECTED) == 0)
+                {
+                    int msg = wParam.ToInt32();
+                    bool down = msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN;
+                    bool up = msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP;
+                    try
+                    {
+                        if (HandleKey((int)k.vkCode, down, up)) return (IntPtr)1;
+                    }
+                    catch (Exception ex) { Program.Log("hook: " + ex); }
+                }
+            }
+            return Native.CallNextHookEx(hook, nCode, wParam, lParam);
+        }
+
+        // Returns true when the key must be hidden from the rest of the system.
+        bool HandleKey(int vk, bool down, bool up)
+        {
+            if (up) return swallowed.Remove(vk);
+            if (!down) return false;
+
+            bool repeat = swallowed.Contains(vk);
+
+            if (!active)
+            {
+                // Plain CapsLock opens the grid; Shift+CapsLock keeps its normal behaviour.
+                if (vk == VK_CAPITAL && !IsDown(VK_SHIFT) && !IsDown(VK_CONTROL) && !IsDown(VK_MENU))
+                {
+                    swallowed.Add(vk);
+                    if (!repeat) Activate();
+                    return true;
+                }
+                return false;
+            }
+
+            // Modifiers pass through, so Ctrl+Space gives a real Ctrl+click.
+            if (IsModifier(vk)) return false;
+
+            swallowed.Add(vk);
+            if (repeat && !IsRepeatable(vk)) return true;
+            OnKey(vk);
+            return true;
+        }
+
+        static bool IsDown(int vk) { return (Native.GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+        static bool IsModifier(int vk)
+        {
+            return vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN
+                || (vk >= 0xA0 && vk <= 0xA5);
+        }
+
+        bool IsRepeatable(int vk)
+        {
+            if (vk >= VK_LEFT && vk <= VK_DOWN) return true;
+            char ch = VkToChar(vk);
+            return st.Mode == Mode.Sub && NudgeDir(ch) != Point.Empty && cfg.SubKeys.IndexOf(ch) < 0;
+        }
+
+        static char VkToChar(int vk)
+        {
+            if (vk >= 0x41 && vk <= 0x5A) return (char)('a' + vk - 0x41);
+            if (vk >= 0x30 && vk <= 0x39) return (char)('0' + vk - 0x30);
+            return '\0';
+        }
+
+        static Point NudgeDir(char ch)
+        {
+            switch (ch)
+            {
+                case 'h': return new Point(-1, 0);
+                case 'j': return new Point(0, 1);
+                case 'k': return new Point(0, -1);
+                case 'l': return new Point(1, 0);
+            }
+            return Point.Empty;
+        }
+
+        // -------------------------------------------------------- actions
+
+        void Activate()
+        {
+            ReloadConfigIfChanged();
+            Native.POINT p;
+            Native.GetCursorPos(out p);
+            st.Reset(cfg, Screen.FromPoint(new Point(p.X, p.Y)).Bounds);
+            active = true;
+            overlay.BeginInvoke(new Action(overlay.ShowOverlay));
+        }
+
+        void Deactivate()
+        {
+            active = false;
+            overlay.BeginInvoke(new Action(overlay.Hide));
+        }
+
+        void OnKey(int vk)
+        {
+            switch (vk)
+            {
+                case VK_ESCAPE:
+                case VK_CAPITAL: Deactivate(); return;
+                case VK_SPACE: ClickAndClose(Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 1); return;
+                case VK_TAB: ClickAndClose(Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 2); return;
+                case VK_RETURN: ClickAndClose(Native.MOUSEEVENTF_RIGHTDOWN, Native.MOUSEEVENTF_RIGHTUP, 1); return;
+                case VK_OEM_PERIOD: ClickAndClose(Native.MOUSEEVENTF_MIDDLEDOWN, Native.MOUSEEVENTF_MIDDLEUP, 1); return;
+                case VK_BACK: Back(); return;
+                case VK_LEFT: Nudge(-1, 0); return;
+                case VK_RIGHT: Nudge(1, 0); return;
+                case VK_UP: Nudge(0, -1); return;
+                case VK_DOWN: Nudge(0, 1); return;
+            }
+
+            char ch = VkToChar(vk);
+            if (ch == '\0') return;
+
+            if (st.Mode == Mode.Sub)
+            {
+                int i = cfg.SubKeys.IndexOf(ch);
+                if (i >= 0)
+                {
+                    st.SelSub = i;
+                    MoveTo(st.ToScreen(st.SubCell(i)));
+                    overlay.RequestRender();
+                    return;
+                }
+                Point d = NudgeDir(ch);
+                if (d != Point.Empty) Nudge(d.X, d.Y);
+                return;
+            }
+
+            int k = cfg.GridKeys.IndexOf(ch);
+            if (k < 0) return;
+            if (st.TypedCol < 0)
+            {
+                if (k < st.Cols) { st.TypedCol = k; overlay.RequestRender(); }
+            }
+            else if (k < st.Rows)
+            {
+                st.SelCol = st.TypedCol;
+                st.SelRow = k;
+                st.SelSub = -1;
+                st.Mode = Mode.Sub;
+                MoveTo(st.ToScreen(st.Cell(st.SelCol, st.SelRow)));
+                overlay.RequestRender();
+            }
+        }
+
+        void Back()
+        {
+            if (st.Mode == Mode.Sub) { st.Mode = Mode.Grid; st.TypedCol = st.SelCol; st.SelSub = -1; }
+            else if (st.TypedCol >= 0) st.TypedCol = -1;
+            overlay.RequestRender();
+        }
+
+        void Nudge(int dx, int dy)
+        {
+            int step = IsDown(VK_SHIFT) ? cfg.NudgeBig : cfg.Nudge;
+            Native.POINT p;
+            Native.GetCursorPos(out p);
+            Rectangle b = st.Bounds;
+            int x = Math.Max(b.Left, Math.Min(b.Right - 1, p.X + dx * step));
+            int y = Math.Max(b.Top, Math.Min(b.Bottom - 1, p.Y + dy * step));
+            Native.SetCursorPos(x, y);
+        }
+
+        static void MoveTo(Point p) { Native.SetCursorPos(p.X, p.Y); }
+
+        void ClickAndClose(uint downFlag, uint upFlag, int count)
+        {
+            Deactivate();
+            // Queued after the hide, so the click lands on the window below the overlay.
+            overlay.BeginInvoke(new Action(delegate { Native.Click(downFlag, upFlag, count); }));
+        }
+
+        static Icon MakeIcon()
+        {
+            using (var bmp = new Bitmap(32, 32))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                using (var back = new SolidBrush(Color.FromArgb(255, 30, 30, 30)))
+                using (var fore = new SolidBrush(Color.FromArgb(255, 255, 216, 77)))
+                using (var font = new Font("Segoe UI", 20, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var fmt = new StringFormat())
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    g.FillRectangle(back, 2, 2, 28, 28);
+                    fmt.Alignment = StringAlignment.Center;
+                    fmt.LineAlignment = StringAlignment.Center;
+                    g.DrawString("K", font, fore, new RectangleF(0, 0, 32, 32), fmt);
+                }
+                return Icon.FromHandle(bmp.GetHicon());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ overlay
+
+    class Overlay : Form
+    {
+        readonly GridState st;
+        readonly StringFormat centered;
+        bool renderQueued;
+
+        public Overlay(GridState st)
+        {
+            this.st = st;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            Text = "Keyhop";
+
+            centered = new StringFormat(StringFormat.GenericTypographic);
+            centered.Alignment = StringAlignment.Center;
+            centered.LineAlignment = StringAlignment.Center;
+            centered.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_TOPMOST | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE
+                            | Native.WS_EX_TRANSPARENT | Native.WS_EX_LAYERED;
+                return cp;
+            }
+        }
+
+        public void ShowOverlay()
+        {
+            Bounds = st.Bounds;
+            Render();
+            if (!Visible) Show();
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOACTIVATE | Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_SHOWWINDOW);
+        }
+
+        // Coalesces state changes coming from the keyboard hook into one redraw.
+        public void RequestRender()
+        {
+            if (renderQueued) return;
+            renderQueued = true;
+            BeginInvoke(new Action(delegate
+            {
+                renderQueued = false;
+                if (Visible) Render();
+            }));
+        }
+
+        float DpiScale { get { return Native.GetDpi(Handle) / 96f; } }
+
+        // Per-pixel alpha: the frame is drawn into an ARGB bitmap and pushed with UpdateLayeredWindow,
+        // so lines and labels can be translucent while the rest stays fully transparent.
+        void Render()
+        {
+            if (st.Cfg == null) return;
+            Rectangle b = st.Bounds;
+            using (var bmp = new Bitmap(b.Width, b.Height))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                    g.SmoothingMode = SmoothingMode.None;
+                    try
+                    {
+                        if (st.Mode == Mode.Grid) PaintGrid(g, b.Width, b.Height); else PaintSub(g);
+                    }
+                    catch (Exception ex) { Program.Log("paint: " + ex); }
+                }
+                Native.UpdateLayered(Handle, bmp, b.Location, (byte)Math.Round(st.Cfg.Opacity * 255));
+            }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e) { }
+        protected override void OnPaint(PaintEventArgs e) { }
+
+        void PaintGrid(Graphics g, int w, int h)
+        {
+            Config c = st.Cfg;
+            float scale = DpiScale;
+            using (var line = new Pen(c.LineColor))
+            using (var hl = new Pen(c.Highlight, Math.Max(2f, 3f * scale)))
+            using (var back = new SolidBrush(c.LabelBack))
+            using (var fore = new SolidBrush(c.LabelText))
+            using (var font = new Font("Segoe UI", c.FontSize * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                if (st.TypedCol < 0)
+                {
+                    for (int i = 1; i < st.Cols; i++) { int x = (int)st.Cell(i, 0).X; g.DrawLine(line, x, 0, x, h); }
+                    for (int j = 1; j < st.Rows; j++) { int y = (int)st.Cell(0, j).Y; g.DrawLine(line, 0, y, w, y); }
+                    for (int i = 0; i < st.Cols; i++)
+                        for (int j = 0; j < st.Rows; j++)
+                            DrawLabel(g, Label(i, j), st.Cell(i, j), font, back, fore, scale);
+                }
+                else
+                {
+                    // Only the chosen column remains, so the second letter is easy to find.
+                    for (int j = 0; j < st.Rows; j++)
+                    {
+                        RectangleF r = st.Cell(st.TypedCol, j);
+                        g.DrawRectangle(line, r.X, r.Y, r.Width, r.Height);
+                        DrawLabel(g, Label(st.TypedCol, j), r, font, back, fore, scale);
+                    }
+                    RectangleF col = st.Cell(st.TypedCol, 0);
+                    g.DrawRectangle(hl, col.X, 0, col.Width, h - 1);
+                }
+            }
+        }
+
+        void PaintSub(Graphics g)
+        {
+            Config c = st.Cfg;
+            float scale = DpiScale;
+            RectangleF cell = st.Cell(st.SelCol, st.SelRow);
+            RectangleF first = st.SubCell(0);
+            float px = Math.Max(7f, Math.Min(c.FontSize * scale, Math.Min(first.Height * 0.6f, first.Width * 0.75f)));
+            using (var line = new Pen(c.LineColor))
+            using (var hl = new Pen(c.Highlight, Math.Max(2f, 2f * scale)))
+            using (var back = new SolidBrush(c.LabelBack))
+            using (var hlBack = new SolidBrush(c.Highlight))
+            using (var fore = new SolidBrush(c.LabelText))
+            using (var font = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                for (int i = 1; i < st.SubCols; i++)
+                {
+                    float x = cell.X + i * cell.Width / st.SubCols;
+                    g.DrawLine(line, x, cell.Y, x, cell.Bottom);
+                }
+                for (int j = 1; j < st.SubRows; j++)
+                {
+                    float y = cell.Y + j * cell.Height / st.SubRows;
+                    g.DrawLine(line, cell.X, y, cell.Right, y);
+                }
+                for (int i = 0; i < c.SubKeys.Length; i++)
+                    DrawLabel(g, c.SubKeys[i].ToString().ToUpperInvariant(), st.SubCell(i), font,
+                        i == st.SelSub ? hlBack : back, fore, scale * 0.5f);
+                g.DrawRectangle(hl, cell.X, cell.Y, cell.Width, cell.Height);
+            }
+        }
+
+        string Label(int col, int row)
+        {
+            return (st.Cfg.GridKeys[col].ToString() + st.Cfg.GridKeys[row]).ToUpperInvariant();
+        }
+
+        void DrawLabel(Graphics g, string text, RectangleF cell, Font font, Brush back, Brush fore, float pad)
+        {
+            SizeF sz = g.MeasureString(text, font, PointF.Empty, centered);
+            float bw = sz.Width + 6f * pad, bh = sz.Height + 2f * pad;
+            float cx = cell.X + cell.Width / 2, cy = cell.Y + cell.Height / 2;
+            var box = new RectangleF(cx - bw / 2, cy - bh / 2, bw, bh);
+            g.FillRectangle(back, box);
+            g.DrawString(text, font, fore, box, centered);
+        }
+    }
+
+    // ------------------------------------------------------------------ Win32
+
+    static class Native
+    {
+        public const int WH_KEYBOARD_LL = 13;
+        public const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSKEYDOWN = 0x104, WM_SYSKEYUP = 0x105;
+        public const uint LLKHF_INJECTED = 0x10;
+        public const int WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80,
+                         WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000;
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40;
+        const int ULW_ALPHA = 2;
+        const byte AC_SRC_OVER = 0, AC_SRC_ALPHA = 1;
+        public const uint INPUT_MOUSE = 0;
+        public const uint MOUSEEVENTF_LEFTDOWN = 0x2, MOUSEEVENTF_LEFTUP = 0x4,
+                          MOUSEEVENTF_RIGHTDOWN = 0x8, MOUSEEVENTF_RIGHTUP = 0x10,
+                          MOUSEEVENTF_MIDDLEDOWN = 0x20, MOUSEEVENTF_MIDDLEUP = 0x40;
+
+        public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr dwExtraInfo; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
+
+        // MOUSEINPUT is the largest member of the INPUT union, so this layout has the right size.
+        [StructLayout(LayoutKind.Sequential)]
+        public struct INPUT { public uint type; public MOUSEINPUT mi; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SIZE { public int cx, cy; }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
+            IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+
+        public static void UpdateLayered(IntPtr hwnd, Bitmap bmp, Point pos, byte alpha)
+        {
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            IntPtr memDc = CreateCompatibleDC(screenDc);
+            IntPtr hBmp = bmp.GetHbitmap(Color.FromArgb(0));   // keeps the alpha channel
+            IntPtr old = SelectObject(memDc, hBmp);
+            try
+            {
+                var size = new SIZE { cx = bmp.Width, cy = bmp.Height };
+                var src = new POINT();
+                var dst = new POINT { X = pos.X, Y = pos.Y };
+                var blend = new BLENDFUNCTION { BlendOp = AC_SRC_OVER, SourceConstantAlpha = alpha, AlphaFormat = AC_SRC_ALPHA };
+                if (!UpdateLayeredWindow(hwnd, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, ULW_ALPHA))
+                    Program.Log("UpdateLayeredWindow failed: " + Marshal.GetLastWin32Error());
+            }
+            finally
+            {
+                SelectObject(memDc, old);
+                DeleteObject(hBmp);
+                DeleteDC(memDc);
+                ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint threadId);
+        [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+        [DllImport("user32.dll")]
+        public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+        [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+
+        public static void EnableDpiAwareness()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: work in physical pixels everywhere.
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+            }
+            catch (EntryPointNotFoundException) { }
+            SetProcessDPIAware();
+        }
+
+        public static uint GetDpi(IntPtr hwnd)
+        {
+            try { uint d = GetDpiForWindow(hwnd); return d == 0 ? 96u : d; }
+            catch (EntryPointNotFoundException) { return 96; }
+        }
+
+        public static void Click(uint downFlag, uint upFlag, int count)
+        {
+            var inputs = new INPUT[count * 2];
+            for (int i = 0; i < count; i++)
+            {
+                inputs[i * 2].type = INPUT_MOUSE;
+                inputs[i * 2].mi.dwFlags = downFlag;
+                inputs[i * 2 + 1].type = INPUT_MOUSE;
+                inputs[i * 2 + 1].mi.dwFlags = upFlag;
+            }
+            if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT))) == 0)
+                Program.Log("SendInput failed: " + Marshal.GetLastWin32Error());
+        }
+    }
+}
