@@ -1,6 +1,7 @@
 // Keyhop - keyboard-driven pointer for Windows.
-// Press CapsLock, type two letters to jump to a grid cell, optionally one more
-// letter to refine inside the cell, then Space/Enter/Tab/. to click.
+// Tap CapsLock for the grid: two letters jump to a cell, one more refines, Space/Enter/Tab/. click.
+// Hold CapsLock for the command layer: j/k scroll, Space click (repeat = double click),
+// v grab/drop, y copy, digits click saved marks.
 // Written in C# 5 so it compiles with the csc.exe bundled in Windows.
 
 using System;
@@ -226,6 +227,9 @@ highlight = #FF8C00
         public int SelCol, SelRow;        // chosen cell once Mode == Sub
         public int SelSub = -1;           // chosen sub cell, -1 = none
         public Mode ScrollFrom;           // mode to return to when leaving scroll mode with Backspace
+        public bool GridOn;               // grid overlay open
+        public bool Dragging;             // left button held down by Keyhop
+        public string Toast;              // short message shown at the top of the screen, null = none
         public readonly Dictionary<int, Point> Marks = new Dictionary<int, Point>();  // digit -> screen point
 
         public static string MarksPath { get { return Path.Combine(Program.BaseDir, "keyhop.marks"); } }
@@ -327,11 +331,19 @@ highlight = #FF8C00
         readonly GridState st = new GridState();
         readonly HashSet<int> swallowed = new HashSet<int>();  // keys whose key-down we ate (also = held keys)
         readonly System.Windows.Forms.Timer scrollTimer = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer glideTimer = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer toastTimer = new System.Windows.Forms.Timer();
         readonly Stopwatch clock = Stopwatch.StartNew();
         double scrollStart, scrollLast, accV, accH;
+        Point glideFrom, glideTarget;
+        double glideStart;
+        const double GLIDE_SECONDS = 0.12;
         Config cfg;
         DateTime cfgTime;
-        bool active;
+
+        // CapsLock is dual-role: tapped alone it opens the grid, held it is a command layer.
+        bool capsHeld;      // CapsLock physically down (and owned by us)
+        bool capsUsed;      // a layer key was pressed during this hold, so the release is not a tap
 
         public KeyhopApp()
         {
@@ -340,13 +352,17 @@ highlight = #FF8C00
             st.LoadMarks();
             scrollTimer.Interval = 15;
             scrollTimer.Tick += ScrollTick;
+            glideTimer.Interval = 10;
+            glideTimer.Tick += GlideTick;
+            toastTimer.Interval = 900;
+            toastTimer.Tick += delegate { toastTimer.Stop(); st.Toast = null; SyncOverlay(); };
 
             overlay = new Overlay(st);
             IntPtr forceHandle = overlay.Handle;   // create the window now so the first show is instant
 
             tray = new NotifyIcon();
             tray.Icon = MakeIcon();
-            tray.Text = "Keyhop - CapsLock per la griglia";
+            tray.Text = "Keyhop - CapsLock: tocco = griglia, tenuto = comandi";
             var menu = new ContextMenuStrip();
             menu.Items.Add("Apri configurazione", null, delegate { OpenConfig(); });
             menu.Items.Add("Ricarica configurazione", null, delegate { LoadConfig(true); });
@@ -368,6 +384,7 @@ highlight = #FF8C00
         protected override void ExitThreadCore()
         {
             if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+            if (st.Dragging) Native.Button(Native.MOUSEEVENTF_LEFTUP);
             tray.Visible = false;
             tray.Dispose();
             overlay.Dispose();
@@ -429,29 +446,67 @@ highlight = #FF8C00
         // Returns true when the key must be hidden from the rest of the system.
         bool HandleKey(int vk, int scan, bool down, bool up)
         {
+            if (vk == VK_CAPITAL) return HandleCaps(down, up);
             if (up) return swallowed.Remove(vk);
             if (!down) return false;
 
             bool repeat = swallowed.Contains(vk);
 
-            if (!active)
+            if (capsHeld)
             {
-                // Plain CapsLock opens the grid; Shift+CapsLock keeps its normal behaviour.
-                if (vk == VK_CAPITAL && !IsDown(VK_SHIFT) && !IsDown(VK_CONTROL) && !IsDown(VK_MENU))
-                {
-                    swallowed.Add(vk);
-                    if (!repeat) Activate();
-                    return true;
-                }
-                return false;
+                // Modifiers pass through, so CapsLock+Shift+Space is a real Shift+click.
+                if (IsModifier(vk)) return false;
+                swallowed.Add(vk);
+                capsUsed = true;
+                if (repeat && !(vk >= VK_LEFT && vk <= VK_DOWN)) return true;
+                OnLayerKey(vk);
+                return true;
             }
 
-            // Modifiers pass through, so Ctrl+Space gives a real Ctrl+click.
-            if (IsModifier(vk)) return false;
+            if (st.GridOn)
+            {
+                if (IsModifier(vk)) return false;
+                swallowed.Add(vk);
+                if (repeat && !IsRepeatable(vk)) return true;
+                OnKey(vk, scan);
+                return true;
+            }
 
-            swallowed.Add(vk);
-            if (repeat && !IsRepeatable(vk)) return true;
-            OnKey(vk, scan);
+            // Esc while dragging: let the app see it (most cancel the drag), then let go of the button.
+            if (st.Dragging && vk == VK_ESCAPE)
+            {
+                Post(EndDrag);
+                return false;
+            }
+            return false;
+        }
+
+        bool HandleCaps(bool down, bool up)
+        {
+            if (up)
+            {
+                bool ours = swallowed.Remove(VK_CAPITAL);
+                if (ours && capsHeld)
+                {
+                    capsHeld = false;
+                    if (!capsUsed) OpenGrid();
+                }
+                return ours;
+            }
+            if (!down) return false;
+            if (swallowed.Contains(VK_CAPITAL)) return true;   // auto-repeat while held
+            // Shift/Ctrl/Alt + CapsLock keeps the normal caps lock toggle.
+            if (IsDown(VK_SHIFT) || IsDown(VK_CONTROL) || IsDown(VK_MENU)) return false;
+
+            swallowed.Add(VK_CAPITAL);
+            capsHeld = true;
+            capsUsed = false;
+            if (st.GridOn)
+            {
+                // CapsLock closes the grid; its release must not reopen it.
+                CloseGrid();
+                capsUsed = true;
+            }
             return true;
         }
 
@@ -496,45 +551,108 @@ highlight = #FF8C00
             return Point.Empty;
         }
 
-        // -------------------------------------------------------- actions
+        // Runs an action after the hook callback has returned.
+        void Post(Action a) { overlay.BeginInvoke(a); }
 
-        void Activate()
+        void SyncOverlay()
+        {
+            Post(delegate
+            {
+                if (st.GridOn || st.Dragging || st.Toast != null) overlay.ShowOverlay();
+                else overlay.Hide();
+            });
+        }
+
+        void ShowToast(string text)
+        {
+            st.Toast = text;
+            toastTimer.Stop();
+            toastTimer.Start();
+            SyncOverlay();
+        }
+
+        // -------------------------------------------------------- command layer (CapsLock held)
+
+        void OnLayerKey(int vk)
+        {
+            switch (vk)
+            {
+                case VK_SPACE:
+                    // Each press is a click: two quick presses are a real double click, three a triple click.
+                    if (st.Dragging) Post(EndDrag);
+                    else Post(delegate { Native.Click(Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 1); });
+                    return;
+                case VK_RETURN:
+                    if (!st.Dragging) Post(delegate { Native.Click(Native.MOUSEEVENTF_RIGHTDOWN, Native.MOUSEEVENTF_RIGHTUP, 1); });
+                    return;
+                case VK_ESCAPE:
+                    if (st.Dragging) Post(EndDrag);
+                    return;
+                case 'V':
+                    if (st.Dragging) Post(EndDrag); else StartDrag();
+                    return;
+                case 'Y':
+                    Post(Native.Copy);
+                    ShowToast("Copiato");
+                    return;
+                case VK_LEFT: Nudge(-1, 0); return;
+                case VK_RIGHT: Nudge(1, 0); return;
+                case VK_UP: Nudge(0, -1); return;
+                case VK_DOWN: Nudge(0, 1); return;
+            }
+
+            if (IsScrollLetter(vk)) { StartScroll(); return; }
+
+            int digit = VkToDigit(vk);
+            if (digit >= 0)
+            {
+                if (IsDown(VK_CONTROL)) { SaveMark(digit); return; }
+                Point p;
+                if (!st.Marks.TryGetValue(digit, out p)) { ShowToast("Segnaposto " + digit + " vuoto"); return; }
+                MoveTo(p);
+                // While dragging a mark is a drop target, otherwise it is a click.
+                if (!st.Dragging) Post(delegate { Native.Click(Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 1); });
+            }
+        }
+
+        // -------------------------------------------------------- grid (CapsLock tapped)
+
+        void OpenGrid()
         {
             ReloadConfigIfChanged();
             Native.POINT p;
             Native.GetCursorPos(out p);
             st.Reset(cfg, Screen.FromPoint(new Point(p.X, p.Y)).Bounds);
-            active = true;
-            overlay.BeginInvoke(new Action(overlay.ShowOverlay));
+            st.GridOn = true;
+            SyncOverlay();
         }
 
-        void Deactivate()
+        void CloseGrid()
         {
-            active = false;
-            scrollTimer.Stop();
-            overlay.BeginInvoke(new Action(overlay.Hide));
+            st.GridOn = false;
+            if (!capsHeld) scrollTimer.Stop();
+            SyncOverlay();
         }
 
         void OnKey(int vk, int scan)
         {
             if (scan == SCAN_SCROLL)
             {
-                if (st.Mode == Mode.Scroll) Deactivate(); else EnterScroll();
+                if (st.Mode == Mode.Scroll) CloseGrid(); else EnterScroll();
                 return;
             }
             if (st.Mode == Mode.Scroll)
             {
                 if (IsScrollKey(vk)) { StartScroll(); return; }
                 if (vk == VK_BACK) { scrollTimer.Stop(); st.Mode = st.ScrollFrom; overlay.RequestRender(); return; }
-                // Only Esc/CapsLock and the click keys (handled below) do something here.
-                if (vk != VK_ESCAPE && vk != VK_CAPITAL && vk != VK_SPACE && vk != VK_TAB
+                // Only Esc and the click keys (handled below) do something here.
+                if (vk != VK_ESCAPE && vk != VK_SPACE && vk != VK_TAB
                     && vk != VK_RETURN && vk != VK_OEM_PERIOD) return;
             }
 
             switch (vk)
             {
-                case VK_ESCAPE:
-                case VK_CAPITAL: Deactivate(); return;
+                case VK_ESCAPE: CloseGrid(); return;
                 case VK_SPACE: ClickAndClose(Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 1); return;
                 case VK_TAB: ClickAndClose(Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 2); return;
                 case VK_RETURN: ClickAndClose(Native.MOUSEEVENTF_RIGHTDOWN, Native.MOUSEEVENTF_RIGHTUP, 1); return;
@@ -546,7 +664,7 @@ highlight = #FF8C00
                 case VK_DOWN: Nudge(0, 1); return;
             }
 
-            // Digits: Ctrl+N saves the cursor position as mark N, N jumps back to it.
+            // Digits: Ctrl+N saves the cursor position as mark N, N moves to it.
             // A digit used in grid_keys/sub_keys keeps its grid meaning.
             int digit = VkToDigit(vk);
             if (digit >= 0)
@@ -606,13 +724,75 @@ highlight = #FF8C00
             int step = IsDown(VK_SHIFT) ? cfg.NudgeBig : cfg.Nudge;
             Native.POINT p;
             Native.GetCursorPos(out p);
-            Rectangle b = st.Bounds;
+            Rectangle b = Screen.FromPoint(new Point(p.X, p.Y)).Bounds;
             int x = Math.Max(b.Left, Math.Min(b.Right - 1, p.X + dx * step));
             int y = Math.Max(b.Top, Math.Min(b.Bottom - 1, p.Y + dy * step));
-            Native.SetCursorPos(x, y);
+            MoveTo(new Point(x, y));
         }
 
-        static void MoveTo(Point p) { Native.SetCursorPos(p.X, p.Y); }
+        void ClickAndClose(uint downFlag, uint upFlag, int count)
+        {
+            CloseGrid();
+            // While dragging, any click key drops at the current position.
+            if (st.Dragging) { Post(EndDrag); return; }
+            // Queued after the hide, so the click lands on the window below the overlay.
+            Post(delegate { Native.Click(downFlag, upFlag, count); });
+        }
+
+        // -------------------------------------------------------- pointer movement and drag
+
+        // Instant jump normally; while dragging the pointer glides there with real move events,
+        // because many apps (Jira boards, HTML drag and drop) ignore a drag that teleports.
+        void MoveTo(Point p)
+        {
+            if (!st.Dragging)
+            {
+                glideTimer.Stop();
+                Native.SetCursorPos(p.X, p.Y);
+                return;
+            }
+            Native.POINT c;
+            Native.GetCursorPos(out c);
+            glideFrom = new Point(c.X, c.Y);
+            glideTarget = p;
+            glideStart = clock.Elapsed.TotalSeconds;
+            if (!glideTimer.Enabled) glideTimer.Start();
+        }
+
+        void GlideTick(object sender, EventArgs e)
+        {
+            double t = (clock.Elapsed.TotalSeconds - glideStart) / GLIDE_SECONDS;
+            if (t >= 1) { glideTimer.Stop(); Native.MoveAbs(glideTarget.X, glideTarget.Y); return; }
+            double ease = t * (2 - t);
+            Native.MoveAbs((int)Math.Round(glideFrom.X + (glideTarget.X - glideFrom.X) * ease),
+                           (int)Math.Round(glideFrom.Y + (glideTarget.Y - glideFrom.Y) * ease));
+        }
+
+        void FinishGlide()
+        {
+            if (!glideTimer.Enabled) return;
+            glideTimer.Stop();
+            Native.MoveAbs(glideTarget.X, glideTarget.Y);
+        }
+
+        void StartDrag()
+        {
+            Native.POINT p;
+            Native.GetCursorPos(out p);
+            if (!st.GridOn) st.Bounds = Screen.FromPoint(new Point(p.X, p.Y)).Bounds;
+            st.Dragging = true;
+            Post(delegate { Native.Button(Native.MOUSEEVENTF_LEFTDOWN); });
+            SyncOverlay();
+        }
+
+        void EndDrag()
+        {
+            if (!st.Dragging) return;
+            FinishGlide();
+            st.Dragging = false;
+            Native.Button(Native.MOUSEEVENTF_LEFTUP);
+            SyncOverlay();
+        }
 
         // -------------------------------------------------------- marks
 
@@ -623,7 +803,8 @@ highlight = #FF8C00
             st.Marks[digit] = new Point(p.X, p.Y);
             overlay.RequestRender();
             // File write happens after the hook has returned.
-            overlay.BeginInvoke(new Action(st.SaveMarks));
+            Post(st.SaveMarks);
+            ShowToast("Segnaposto " + digit + " salvato");
         }
 
         void JumpToMark(int digit)
@@ -639,7 +820,7 @@ highlight = #FF8C00
             overlay.RequestRender();
         }
 
-        // -------------------------------------------------------- scroll mode
+        // -------------------------------------------------------- scroll
 
         void EnterScroll()
         {
@@ -650,8 +831,12 @@ highlight = #FF8C00
 
         static bool IsScrollKey(int vk)
         {
-            return (vk >= VK_LEFT && vk <= VK_DOWN)
-                || vk == 'H' || vk == 'J' || vk == 'K' || vk == 'L' || vk == 'D' || vk == 'U';
+            return (vk >= VK_LEFT && vk <= VK_DOWN) || IsScrollLetter(vk);
+        }
+
+        static bool IsScrollLetter(int vk)
+        {
+            return vk == 'H' || vk == 'J' || vk == 'K' || vk == 'L' || vk == 'D' || vk == 'U';
         }
 
         bool Held(int vk) { return swallowed.Contains(vk); }
@@ -667,16 +852,18 @@ highlight = #FF8C00
         // Runs while a scroll key is held: sends small wheel steps for smooth, continuous scrolling.
         void ScrollTick(object sender, EventArgs e)
         {
-            if (!active || st.Mode != Mode.Scroll) { scrollTimer.Stop(); return; }
+            bool gridScroll = st.GridOn && st.Mode == Mode.Scroll;
+            if (!gridScroll && !capsHeld) { scrollTimer.Stop(); return; }
 
             int v = 0, h = 0;
             bool fast = false;
-            if (Held(VK_UP) || Held('K')) v += 1;
-            if (Held(VK_DOWN) || Held('J')) v -= 1;
+            bool arrows = gridScroll;   // in the layer the arrows move the pointer instead
+            if ((arrows && Held(VK_UP)) || Held('K')) v += 1;
+            if ((arrows && Held(VK_DOWN)) || Held('J')) v -= 1;
             if (Held('U')) { v += 1; fast = true; }
             if (Held('D')) { v -= 1; fast = true; }
-            if (Held(VK_RIGHT) || Held('L')) h += 1;
-            if (Held(VK_LEFT) || Held('H')) h -= 1;
+            if ((arrows && Held(VK_RIGHT)) || Held('L')) h += 1;
+            if ((arrows && Held(VK_LEFT)) || Held('H')) h -= 1;
             if (v == 0 && h == 0) { scrollTimer.Stop(); return; }
 
             double now = clock.Elapsed.TotalSeconds;
@@ -690,13 +877,6 @@ highlight = #FF8C00
             accH += h * step;
             if (Math.Abs(accV) >= MIN_WHEEL_CHUNK) { int d = (int)accV; accV -= d; Native.Wheel(d, false); }
             if (Math.Abs(accH) >= MIN_WHEEL_CHUNK) { int d = (int)accH; accH -= d; Native.Wheel(d, true); }
-        }
-
-        void ClickAndClose(uint downFlag, uint upFlag, int count)
-        {
-            Deactivate();
-            // Queued after the hide, so the click lands on the window below the overlay.
-            overlay.BeginInvoke(new Action(delegate { Native.Click(downFlag, upFlag, count); }));
         }
 
         static Icon MakeIcon()
@@ -795,10 +975,14 @@ highlight = #FF8C00
                     g.SmoothingMode = SmoothingMode.None;
                     try
                     {
-                        if (st.Mode == Mode.Grid) PaintGrid(g, b.Width, b.Height);
-                        else if (st.Mode == Mode.Sub) PaintSub(g);
-                        else PaintScroll(g);
-                        if (st.Mode != Mode.Scroll) PaintMarks(g);
+                        if (st.GridOn)
+                        {
+                            if (st.Mode == Mode.Grid) PaintGrid(g, b.Width, b.Height);
+                            else if (st.Mode == Mode.Sub) PaintSub(g);
+                            else PaintScroll(g);
+                            if (st.Mode != Mode.Scroll) PaintMarks(g);
+                        }
+                        PaintBanner(g, b.Width);
                     }
                     catch (Exception ex) { Program.Log("paint: " + ex); }
                 }
@@ -870,6 +1054,26 @@ highlight = #FF8C00
                     DrawLabel(g, c.SubKeys[i].ToString().ToUpperInvariant(), st.SubCell(i), font,
                         i == st.SelSub ? hlBack : back, fore, scale * 0.5f);
                 g.DrawRectangle(hl, cell.X, cell.Y, cell.Width, cell.Height);
+            }
+        }
+
+        // Status strip at the top centre: the drag in progress, or a short confirmation.
+        void PaintBanner(Graphics g, int width)
+        {
+            string text = st.Dragging ? "TRASCINAMENTO  -  CapsLock+V o Spazio rilascia  -  Esc annulla" : st.Toast;
+            if (text == null) return;
+            Config c = st.Cfg;
+            float scale = DpiScale;
+            g.TextRenderingHint = TextRenderingHint.AntiAlias;
+            using (var back = new SolidBrush(Color.FromArgb(235, 20, 20, 20)))
+            using (var fore = new SolidBrush(st.Dragging ? c.Highlight : Color.FromArgb(255, 230, 230, 230)))
+            using (var font = new Font("Segoe UI", 13f * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                SizeF sz = g.MeasureString(text, font, PointF.Empty, centered);
+                float w = sz.Width + 28 * scale, h = sz.Height + 14 * scale;
+                var box = new RectangleF((width - w) / 2, 12 * scale, w, h);
+                g.FillRectangle(back, box);
+                g.DrawString(text, font, fore, box, centered);
             }
         }
 
@@ -1040,6 +1244,49 @@ highlight = #FF8C00
         }
 
         const uint MOUSEEVENTF_WHEEL = 0x0800, MOUSEEVENTF_HWHEEL = 0x1000;
+        const uint MOUSEEVENTF_MOVE = 0x0001, MOUSEEVENTF_VIRTUALDESK = 0x4000, MOUSEEVENTF_ABSOLUTE = 0x8000;
+        const int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
+        const uint KEYEVENTF_KEYUP = 0x2;
+
+        [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+        [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+
+        static void Send(INPUT[] inputs)
+        {
+            if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT))) == 0)
+                Program.Log("SendInput failed: " + Marshal.GetLastWin32Error());
+        }
+
+        // A single button transition (press or release) at the current pointer position.
+        public static void Button(uint flag)
+        {
+            var inputs = new INPUT[1];
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].mi.dwFlags = flag;
+            Send(inputs);
+        }
+
+        // Real pointer move event (unlike SetCursorPos), so drag-and-drop code sees the motion.
+        public static void MoveAbs(int x, int y)
+        {
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vw = Math.Max(2, GetSystemMetrics(SM_CXVIRTUALSCREEN)), vh = Math.Max(2, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            var inputs = new INPUT[1];
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].mi.dx = (int)Math.Round((x - vx) * 65535.0 / (vw - 1));
+            inputs[0].mi.dy = (int)Math.Round((y - vy) * 65535.0 / (vh - 1));
+            inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            Send(inputs);
+        }
+
+        // Ctrl+C to the focused window.
+        public static void Copy()
+        {
+            keybd_event(0x11, 0, 0, UIntPtr.Zero);
+            keybd_event(0x43, 0, 0, UIntPtr.Zero);
+            keybd_event(0x43, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
 
         // delta > 0 scrolls up (vertical) or right (horizontal); 120 = one wheel notch.
         public static void Wheel(int delta, bool horizontal)

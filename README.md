@@ -12,9 +12,44 @@ Produce `bin\Keyhop.exe`. Al primo avvio crea `bin\keyhop.ini` con la configuraz
 
 ## Uso
 
+CapsLock ha due ruoli:
+
+- **tocco** (premi e rilascia da solo) → apre la griglia;
+- **tenuto premuto** + un tasto → comando immediato (livello comandi).
+
+`Shift+CapsLock` resta il normale blocco maiuscole.
+
+### Livello comandi (tieni premuto CapsLock)
+
+Premi prima CapsLock, poi gli altri tasti (anche `Shift`/`Ctrl`).
+
+| CapsLock + | Azione |
+|---|---|
+| `j` / `k` | Scroll giù / su, continuo finché tieni premuto |
+| `d` / `u` | Scroll veloce giù / su |
+| `h` / `l` | Scroll sinistra / destra |
+| `Spazio` | Click sinistro; 2 volte di fila = doppio click, 3 = triplo |
+| `Shift` + `Spazio` | Shift+click (estende la selezione) |
+| `Invio` | Click destro |
+| `v` | Afferra (tiene premuto il pulsante); di nuovo `v` o `Spazio` per rilasciare |
+| `y` | Copia (Ctrl+C) |
+| `1`-`9` | Click sul segnaposto (durante un trascinamento: ci porta il cursore) |
+| `Ctrl` + `0`-`9` | Salva la posizione del cursore nel segnaposto |
+| Frecce | Spostamento fine del cursore (con `Shift` passo grande) |
+
+### Selezionare testo e trascinare
+
+- **Una parola**: posiziona il cursore, `CapsLock` + `Spazio Spazio`.
+- **Un tratto di testo**: click all'inizio (griglia + `Spazio`), poi griglia sulla fine + `Shift+Spazio`. Poi `CapsLock` + `y` per copiare.
+- **Trascinare** (file, card Jira, bordi delle finestre, selezioni): posiziona il cursore, `CapsLock` + `v`, scegli la destinazione con la griglia o un segnaposto (il cursore ci scivola), poi `Spazio` o `CapsLock` + `v` per rilasciare. `Esc` annulla.
+
+Durante il trascinamento in alto compare la striscia "TRASCINAMENTO".
+
+### Griglia (tocco di CapsLock)
+
 | Tasto | Azione |
 |---|---|
-| `CapsLock` | Apre / chiude la griglia (`Shift+CapsLock` = blocco maiuscole normale) |
+| `CapsLock` | Chiude la griglia |
 | 2 lettere | Colonna + riga: il cursore salta al centro della cella |
 | 1 lettera (`qwert asdfg zxcvb`) | Sotto-griglia di precisione dentro la cella |
 | Frecce, `h j k l` | Spostamento fine (con `Shift` passo grande) |
@@ -26,9 +61,11 @@ Produce `bin\Keyhop.exe`. Al primo avvio crea `bin\keyhop.ini` con la configuraz
 | `Backspace` | Torna indietro di un passo |
 | `Esc` | Chiude senza cliccare |
 
-### Segnaposti
+Durante un trascinamento, `Spazio` (o un altro tasto di click) rilascia nel punto scelto.
 
-A griglia aperta:
+### Segnaposti nella griglia
+
+A griglia aperta i numeri spostano il cursore senza cliccare:
 
 | Tasto | Azione |
 |---|---|
@@ -37,9 +74,9 @@ A griglia aperta:
 
 I segnaposti compaiono sulla griglia come pallini numerati e sono salvati in `bin\keyhop.marks`, quindi restano anche dopo il riavvio. Funzionano anche i tasti del tastierino numerico.
 
-### Modalità scroll
+### Modalità scroll nella griglia
 
-Si attiva con `ò` (il tasto a destra della `L`) a griglia aperta, anche dopo aver scelto una cella.
+Lo scroll più comodo è `CapsLock` + `j`/`k`. In alternativa si attiva con `ò` (il tasto a destra della `L`) a griglia aperta, anche dopo aver scelto una cella.
 Lo scroll è continuo finché tieni premuto il tasto e accelera dopo un attimo.
 
 | Tasto | Azione |
