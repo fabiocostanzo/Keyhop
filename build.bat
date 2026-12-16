@@ -16,7 +16,7 @@ rem Close a running instance so the exe can be overwritten.
 taskkill /im Keyhop.exe /f >nul 2>&1
 
 "%CSC%" /nologo /target:winexe /platform:x64 /optimize+ /out:bin\Keyhop.exe ^
-  /r:System.Windows.Forms.dll /r:System.Drawing.dll src\Keyhop.cs
+  /r:System.Windows.Forms.dll /r:System.Drawing.dll src\*.cs
 if errorlevel 1 (
   echo Build fallita.
   exit /b 1

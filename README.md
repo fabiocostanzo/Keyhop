@@ -33,9 +33,22 @@ Premi prima CapsLock, poi gli altri tasti (anche `Shift`/`Ctrl`).
 | `Invio` | Click destro |
 | `v` | Afferra (tiene premuto il pulsante); di nuovo `v` o `Spazio` per rilasciare |
 | `y` | Copia (Ctrl+C) |
+| `f` | Etichette sulle icone della finestra attiva: digiti l'etichetta e clicca |
 | `1`-`9` | Click sul segnaposto (durante un trascinamento: ci porta il cursore) |
 | `Ctrl` + `0`-`9` | Salva la posizione del cursore nel segnaposto |
 | Frecce | Spostamento fine del cursore (con `Shift` passo grande) |
+
+### Etichette sulle icone (CapsLock + f)
+
+Keyhop fotografa la finestra attiva, trova le icone (pulsanti nelle righe delle ALV di SAP, barre degli strumenti, icone di stato, anche grigie) e ci mette sopra un'etichetta gialla, come Vimium. Digiti l'etichetta (1 o 2 lettere) e Keyhop clicca.
+
+- Funziona in qualunque programma, anche dove Windows non descrive i pulsanti (SAP GUI, desktop remoto), perché lavora sui pixel. Richiede circa 40-60 ms.
+- Lo screenshot resta solo in memoria per il tempo dell'analisi e viene eliminato subito: non viene salvato su disco né inviato altrove.
+- Come funziona: i colori più diffusi sono lo sfondo; tutto il resto viene raggruppato in macchie; una macchia è un'icona se ha le dimensioni giuste e contiene colore pieno, oppure, se è grigia, è più alta del testo e non fa parte di una parola.
+- Tenendo premuto `Shift` o `Ctrl` sull'ultima lettera si ottiene Shift+click o Ctrl+click.
+- Durante un trascinamento l'etichetta porta il cursore sull'icona senza cliccare.
+- `Backspace` cancella l'ultima lettera, `Esc` chiude.
+- **Limiti**: qualche etichetta in più su testo colorato (es. banner); icone molto sottili o attaccate a una parola possono sfuggire. In quei casi c'è la griglia.
 
 ### Selezionare testo e trascinare
 

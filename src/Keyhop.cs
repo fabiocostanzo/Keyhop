@@ -66,7 +66,10 @@ namespace Keyhop
         public int NudgeBig = 40;
         public int ScrollSpeed = 1500;     // wheel units per second (120 = one notch)
         public int ScrollFast = 4;         // multiplier for d/u
-        public float FontSize = 12f;      // pixels at 100% scaling
+        public string HintKeys = "asdfghjklqwertyuiopzxcvbnm";
+        public Color HintBack = ParseColor("#FFD84D");
+        public Color HintText = ParseColor("#1E1E1E");
+        public float FontSize = 12f;     // pixels at 100% scaling
         public double Opacity = 1.0;
         public Color LineColor = ParseColor("#CCA0A0A0");
         public Color LabelBack = ParseColor("#8C141414");
@@ -108,6 +111,11 @@ label_text = #CCA0A0A0
 # Sfondo dietro le lettere (00 davanti per toglierlo)
 label_back = #8C141414
 highlight = #FF8C00
+
+# Etichette sulle icone (CapsLock+f): tasti usati, colore di sfondo e del testo
+hint_keys = asdfghjklqwertyuiopzxcvbnm
+hint_back = #FFD84D
+hint_text = #1E1E1E
 ";
 
         public static string FilePath { get { return Path.Combine(Program.BaseDir, "keyhop.ini"); } }
@@ -164,6 +172,9 @@ highlight = #FF8C00
                 case "label_back": LabelBack = ParseColor(val); break;
                 case "label_text": LabelText = ParseColor(val); break;
                 case "highlight": Highlight = ParseColor(val); break;
+                case "hint_keys": HintKeys = val.ToLowerInvariant(); break;
+                case "hint_back": HintBack = ParseColor(val); break;
+                case "hint_text": HintText = ParseColor(val); break;
                 default: throw new Exception("chiave sconosciuta");
             }
         }
@@ -175,6 +186,8 @@ highlight = #FF8C00
             if (why != null) { errors.Add("grid_keys: " + why); GridKeys = def.GridKeys; }
             why = CheckKeys(SubKeys, 1);
             if (why != null) { errors.Add("sub_keys: " + why); SubKeys = def.SubKeys; }
+            why = CheckKeys(HintKeys, 2);
+            if (why != null) { errors.Add("hint_keys: " + why); HintKeys = def.HintKeys; }
         }
 
         static string CheckKeys(string keys, int min)
@@ -215,7 +228,7 @@ highlight = #FF8C00
 
     // ------------------------------------------------------------------ state
 
-    enum Mode { Grid, Sub, Scroll }
+    enum Mode { Grid, Sub, Scroll, Hint }
 
     class GridState
     {
@@ -230,6 +243,9 @@ highlight = #FF8C00
         public bool GridOn;               // grid overlay open
         public bool Dragging;             // left button held down by Keyhop
         public string Toast;              // short message shown at the top of the screen, null = none
+        public List<Rectangle> Hints;     // hint targets in screen coordinates, null while detecting
+        public string[] HintLabels;
+        public string HintTyped = "";
         public readonly Dictionary<int, Point> Marks = new Dictionary<int, Point>();  // digit -> screen point
 
         public static string MarksPath { get { return Path.Combine(Program.BaseDir, "keyhop.marks"); } }
@@ -452,6 +468,18 @@ highlight = #FF8C00
 
             bool repeat = swallowed.Contains(vk);
 
+            // The grid can only be open together with a held CapsLock in hint mode (CapsLock+f):
+            // then the letters belong to the hints, not to the layer.
+            if (st.GridOn)
+            {
+                if (IsModifier(vk)) return false;
+                swallowed.Add(vk);
+                if (capsHeld) capsUsed = true;
+                if (repeat && !IsRepeatable(vk)) return true;
+                OnKey(vk, scan);
+                return true;
+            }
+
             if (capsHeld)
             {
                 // Modifiers pass through, so CapsLock+Shift+Space is a real Shift+click.
@@ -460,15 +488,6 @@ highlight = #FF8C00
                 capsUsed = true;
                 if (repeat && !(vk >= VK_LEFT && vk <= VK_DOWN)) return true;
                 OnLayerKey(vk);
-                return true;
-            }
-
-            if (st.GridOn)
-            {
-                if (IsModifier(vk)) return false;
-                swallowed.Add(vk);
-                if (repeat && !IsRepeatable(vk)) return true;
-                OnKey(vk, scan);
                 return true;
             }
 
@@ -591,6 +610,9 @@ highlight = #FF8C00
                 case 'V':
                     if (st.Dragging) Post(EndDrag); else StartDrag();
                     return;
+                case 'F':
+                    StartHints();
+                    return;
                 case 'Y':
                     Post(Native.Copy);
                     ShowToast("Copiato");
@@ -634,8 +656,122 @@ highlight = #FF8C00
             SyncOverlay();
         }
 
+        // -------------------------------------------------------- hints (CapsLock+f)
+
+        // Labels the icons of the foreground window, found from its pixels (works in any app,
+        // SAP GUI included). Typing a label clicks it; while dragging it moves there instead.
+        void StartHints()
+        {
+            ReloadConfigIfChanged();
+            IntPtr fg = Native.GetForegroundWindow();
+            Rectangle win = Native.GetWindowRectangle(fg);
+            Native.POINT p;
+            Native.GetCursorPos(out p);
+            Rectangle mon = win.Width > 0 ? Screen.FromRectangle(win).Bounds : Screen.FromPoint(new Point(p.X, p.Y)).Bounds;
+            Rectangle area = Rectangle.Intersect(win, mon);
+            if (area.Width < 16 || area.Height < 16) area = mon;
+
+            st.Reset(cfg, mon);
+            st.Mode = Mode.Hint;
+            st.Hints = null;
+            st.HintLabels = null;
+            st.HintTyped = "";
+            st.GridOn = true;
+            // Capture and detection (~20-40 ms) run after the hook callback has returned.
+            Post(delegate { LoadHints(area); });
+        }
+
+        void LoadHints(Rectangle area)
+        {
+            List<Rectangle> found;
+            try
+            {
+                using (var bmp = new Bitmap(area.Width, area.Height))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                        g.CopyFromScreen(area.Location, Point.Empty, area.Size);
+                    found = IconDetector.Detect(bmp);
+                }
+            }
+            catch (Exception ex) { Program.Log("hints: " + ex.Message); found = new List<Rectangle>(); }
+            // Give the ~25 MB of screenshot and work buffers back right away instead of whenever .NET decides.
+            GC.Collect();
+            if (!st.GridOn || st.Mode != Mode.Hint) return;   // cancelled meanwhile
+
+            if (found.Count == 0)
+            {
+                st.GridOn = false;
+                ShowToast("Nessun elemento trovato: griglia");
+                OpenGrid();
+                return;
+            }
+            for (int i = 0; i < found.Count; i++) found[i] = new Rectangle(found[i].X + area.X, found[i].Y + area.Y, found[i].Width, found[i].Height);
+            // Reading order: top to bottom, left to right (same row = centres within 6 px).
+            found.Sort(delegate(Rectangle a, Rectangle b)
+            {
+                int ya = a.Y + a.Height / 2, yb = b.Y + b.Height / 2;
+                if (Math.Abs(ya - yb) > 6) return ya.CompareTo(yb);
+                return a.X.CompareTo(b.X);
+            });
+            st.Hints = found;
+            st.HintLabels = MakeLabels(found.Count, cfg.HintKeys);
+            SyncOverlay();
+            CheckHint();   // letters typed while detecting
+        }
+
+        static string[] MakeLabels(int n, string keys)
+        {
+            int k = keys.Length;
+            n = Math.Min(n, k * k);
+            var labels = new string[n];
+            for (int i = 0; i < n; i++)
+                labels[i] = n <= k ? keys[i].ToString() : keys[i / k].ToString() + keys[i % k];
+            return labels;
+        }
+
+        void OnHintKey(int vk)
+        {
+            switch (vk)
+            {
+                case VK_ESCAPE: CloseGrid(); return;
+                case VK_BACK:
+                    if (st.HintTyped.Length > 0) st.HintTyped = st.HintTyped.Substring(0, st.HintTyped.Length - 1);
+                    overlay.RequestRender();
+                    return;
+            }
+            char ch = VkToChar(vk);
+            if (ch == '\0' || cfg.HintKeys.IndexOf(ch) < 0) return;
+            st.HintTyped += ch;
+            CheckHint();
+        }
+
+        void CheckHint()
+        {
+            if (st.HintLabels == null || st.HintTyped.Length == 0) return;
+            int match = -1, count = 0;
+            for (int i = 0; i < st.HintLabels.Length; i++)
+                if (st.HintLabels[i].StartsWith(st.HintTyped)) { count++; match = i; }
+            if (count == 0)
+            {
+                // No label starts like this: ignore the last letter.
+                st.HintTyped = st.HintTyped.Substring(0, st.HintTyped.Length - 1);
+                return;
+            }
+            if (count == 1 && st.HintLabels[match] == st.HintTyped)
+            {
+                Rectangle r = st.Hints[match];
+                Point target = new Point(r.X + r.Width / 2, r.Y + r.Height / 2);
+                CloseGrid();
+                MoveTo(target);
+                if (!st.Dragging) Post(delegate { Native.Click(Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 1); });
+                return;
+            }
+            overlay.RequestRender();
+        }
+
         void OnKey(int vk, int scan)
         {
+            if (st.Mode == Mode.Hint) { OnHintKey(vk); return; }
             if (scan == SCAN_SCROLL)
             {
                 if (st.Mode == Mode.Scroll) CloseGrid(); else EnterScroll();
@@ -979,8 +1115,9 @@ highlight = #FF8C00
                         {
                             if (st.Mode == Mode.Grid) PaintGrid(g, b.Width, b.Height);
                             else if (st.Mode == Mode.Sub) PaintSub(g);
+                            else if (st.Mode == Mode.Hint) PaintHints(g);
                             else PaintScroll(g);
-                            if (st.Mode != Mode.Scroll) PaintMarks(g);
+                            if (st.Mode == Mode.Grid || st.Mode == Mode.Sub) PaintMarks(g);
                         }
                         PaintBanner(g, b.Width);
                     }
@@ -1054,6 +1191,44 @@ highlight = #FF8C00
                     DrawLabel(g, c.SubKeys[i].ToString().ToUpperInvariant(), st.SubCell(i), font,
                         i == st.SelSub ? hlBack : back, fore, scale * 0.5f);
                 g.DrawRectangle(hl, cell.X, cell.Y, cell.Width, cell.Height);
+            }
+        }
+
+        // Vimium-style labels at the top-left of each detected icon; the letters already typed are dimmed
+        // and labels that no longer match are hidden.
+        void PaintHints(Graphics g)
+        {
+            if (st.Hints == null || st.HintLabels == null) return;
+            Config c = st.Cfg;
+            float scale = DpiScale;
+            string typed = st.HintTyped.ToUpperInvariant();
+            using (var back = new SolidBrush(c.HintBack))
+            using (var fore = new SolidBrush(c.HintText))
+            using (var done = new SolidBrush(Color.FromArgb(140, c.HintText)))
+            using (var border = new Pen(Color.FromArgb(200, 0, 0, 0)))
+            using (var font = new Font("Segoe UI", 11f * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fmt = new StringFormat(StringFormat.GenericTypographic))
+            {
+                fmt.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+                float pad = 2 * scale;
+                for (int i = 0; i < st.HintLabels.Length; i++)
+                {
+                    string label = st.HintLabels[i].ToUpperInvariant();
+                    if (!label.StartsWith(typed)) continue;
+                    Rectangle r = st.Hints[i];
+                    float x = r.X - st.Bounds.X - 4 * scale, y = r.Y - st.Bounds.Y - 5 * scale;
+                    SizeF sz = g.MeasureString(label, font, PointF.Empty, fmt);
+                    var box = new RectangleF(x, y, sz.Width + 2 * pad, sz.Height + pad);
+                    g.FillRectangle(back, box);
+                    g.DrawRectangle(border, box.X, box.Y, box.Width, box.Height);
+                    float tx = box.X + pad, ty = box.Y + pad / 2;
+                    if (typed.Length > 0)
+                    {
+                        g.DrawString(typed, font, done, tx, ty, fmt);
+                        tx += g.MeasureString(typed, font, PointF.Empty, fmt).Width;
+                    }
+                    g.DrawString(label.Substring(typed.Length), font, fore, tx, ty, fmt);
+                }
             }
         }
 
@@ -1219,6 +1394,16 @@ highlight = #FF8C00
         [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
         [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+
+        public static Rectangle GetWindowRectangle(IntPtr hwnd)
+        {
+            RECT r;
+            if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out r)) return Rectangle.Empty;
+            return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+        }
         [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
         [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
